@@ -1,8 +1,10 @@
 import os
 import json
+import time
 import datetime
 import requests
-from bs4 import BeautifulSoup
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 # =====================================================================
 # 1. 환경 변수 및 설정
@@ -11,123 +13,96 @@ KAKAO_REST_API_KEY = os.environ.get("KAKAO_REST_API_KEY", "YOUR_REST_API_KEY")
 KAKAO_REFRESH_TOKEN = os.environ.get("KAKAO_REFRESH_TOKEN", "YOUR_REFRESH_TOKEN")
 KAKAO_CLIENT_SECRET = os.environ.get("KAKAO_CLIENT_SECRET", "")
 
-# 한예종 누리포털 실제 주간 식단 조회 URL
-MENU_URL = "https://nuri.karts.ac.kr/nuri/notice2/getWeekMenuView2.do"
 LOGIN_PAGE_URL = "https://nuri.karts.ac.kr/nuri/login.do"
+MENU_URL = "https://nuri.karts.ac.kr/nuri/notice2/getWeekMenuView2.do"
+
+
+def create_retry_session():
+    """네트워크 일시 지연(타임아웃) 발생 시 자동으로 3회까지 재시도하는 세션 생성"""
+    session = requests.Session()
+    retry = Retry(
+        total=3,
+        backoff_factor=2,
+        status_forcelist=[500, 502, 503, 504],
+        allowed_methods=["GET", "POST"]
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
 
 def get_today_menu():
+    """
+    한예종 누리포털(getWeekMenuView2.do)에서 이번 주 식단 JSON을 가져와
+    오늘 요일에 해당하는 점심/저녁 메뉴를 정확히 추출합니다.
+    """
     kst = datetime.timezone(datetime.timedelta(hours=9))
     today = datetime.datetime.now(kst)
-    today_ymd = today.strftime("%Y%m%d")       # 예: 20261210
-    today_str = today.strftime("%Y-%m-%d")     # 예: 2026-12-10
-    today_md = today.strftime("%m.%d")         # 예: 12.10
-    today_md_slash = today.strftime("%m/%d")   # 예: 12/10
-    today_day_num = f"{today.day}일"           # 예: 10일
-    date_display = today.strftime("%m월 %d일 (%a)")
-
+    weekday_idx = today.weekday()  # 0:월, 1:화, 2:수, 3:목, 4:금, 5:토, 6:일
     weekdays_kr = ["월", "화", "수", "목", "금", "토", "일"]
-    today_weekday_kr = weekdays_kr[today.weekday()]
+    date_display = f"{today.month}월 {today.day}일 ({weekdays_kr[weekday_idx]})"
 
+    if weekday_idx >= 5:
+        return f"🍽️ [한예종 오늘의 식단]\n📅 날짜: {date_display}\n\n주말에는 학생식당을 운영하지 않습니다."
+
+    session = create_retry_session()
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Referer": LOGIN_PAGE_URL,
-        "X-Requested-With": "XMLHttpRequest"
+        "Origin": "https://nuri.karts.ac.kr",
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"
     }
 
-    lunch_menu = ""
-    dinner_menu = ""
-
     try:
-        response = requests.get(MENU_URL, headers=headers, timeout=15)
-        if response.status_code != 200 or len(response.text.strip()) < 20:
-            response = requests.post(MENU_URL, headers=headers, data={"searchDate": today_ymd}, timeout=15)
+        # 1단계: 메인 페이지에 먼저 접속하여 JSESSIONID 세션 쿠키 발급받기
+        session.get(LOGIN_PAGE_URL, headers={"User-Agent": headers["User-Agent"]}, timeout=15)
+
+        # 2단계: POST 요청으로 주간 식단 JSON 데이터 가져오기
+        # (Payload가 비어 있거나 기본 파라미터가 필요한 경우 모두 대응)
+        response = session.post(MENU_URL, headers=headers, data={}, timeout=15)
         response.raise_for_status()
 
-        raw_text = response.text.strip()
+        result_json = response.json()
+        data = result_json.get("data", {})
+        week_title = data.get("titl", "")  # 예: "2026/12/07 ~ 2026/12/11"
+        cont_raw = data.get("cont", "")
 
-        # 1) JSON 응답 처리
-        if raw_text.startswith("{") or raw_text.startswith("["):
-            data = json.loads(raw_text)
-            items = data if isinstance(data, list) else data.get("list", data.get("resultList", data.get("data", [])))
-            for item in items:
-                item_str = json.dumps(item, ensure_ascii=False)
-                if any(d in item_str for d in [today_ymd, today_str, today_md, today_md_slash]):
-                    for k, v in item.items():
-                        if not v:
-                            continue
-                        val_clean = str(v).replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n").strip()
-                        if any(word in k.lower() for word in ["lunch", "중식", "점심", "menu1", "bap1"]):
-                            lunch_menu = val_clean
-                        elif any(word in k.lower() for word in ["dinner", "석식", "저녁", "menu2", "bap2"]):
-                            dinner_menu = val_clean
+        if not cont_raw:
+            raise Exception("식단 데이터(cont)가 비어 있습니다.")
 
-        # 2) HTML 테이블 응답 처리
-        if not lunch_menu and not dinner_menu:
-            soup = BeautifulSoup(raw_text, "html.parser")
-            for br in soup.find_all("br"):
-                br.replace_with("\n")
+        # 한예종 식단 데이터는 \x7f (DEL 문자)로 [월중, 월석, 화중, 화석, 수중, 수석, 목중, 목석, 금중, 금석] 구분됨
+        meals = cont_raw.split("\x7f")
 
-            tables = soup.find_all("table")
-            for table in tables:
-                rows = table.find_all("tr")
-                if not rows:
-                    continue
+        lunch_idx = weekday_idx * 2
+        dinner_idx = weekday_idx * 2 + 1
 
-                # [패턴 A] 가로형 주간 식단표
-                header_cells = rows[0].find_all(["th", "td"])
-                target_col_idx = -1
-                for idx, cell in enumerate(header_cells):
-                    h_text = cell.get_text(strip=True)
-                    if (
-                        today_str in h_text
-                        or today_md in h_text
-                        or today_md_slash in h_text
-                        or today_day_num in h_text
-                        or f"({today_weekday_kr})" in h_text
-                    ):
-                        target_col_idx = idx
-                        break
+        def clean_menu(raw_str):
+            if not raw_str:
+                return ""
+            cleaned = (
+                raw_str.replace("<br/>", "\n")
+                .replace("<br />", "\n")
+                .replace("<br>", "\n")
+                .replace("&nbsp;", "")
+                .strip()
+            )
+            # 빈 줄 정리
+            lines = [line.strip() for line in cleaned.split("\n") if line.strip()]
+            return "\n".join(lines)
 
-                if target_col_idx != -1:
-                    for row in rows[1:]:
-                        cols = row.find_all(["th", "td"])
-                        if len(cols) > target_col_idx:
-                            row_label = cols[0].get_text(strip=True)
-                            cell_text = cols[target_col_idx].get_text(separator="\n", strip=True)
-                            if any(w in row_label for w in ["중식", "점심"]):
-                                lunch_menu = cell_text
-                            elif any(w in row_label for w in ["석식", "저녁"]):
-                                dinner_menu = cell_text
-                    if lunch_menu or dinner_menu:
-                        break
-
-                # [패턴 B] 세로형 주간 식단표
-                for row in rows:
-                    row_text = row.get_text(" ", strip=True)
-                    if any(d in row_text for d in [today_str, today_md, today_md_slash, f"({today_weekday_kr})"]):
-                        cols = row.find_all(["th", "td"])
-                        if len(cols) == 3:
-                            lunch_menu = cols[1].get_text(separator="\n", strip=True)
-                            dinner_menu = cols[2].get_text(separator="\n", strip=True)
-                        elif len(cols) >= 4:
-                            lunch_menu = cols[2].get_text(separator="\n", strip=True)
-                            dinner_menu = cols[3].get_text(separator="\n", strip=True)
-                        if lunch_menu or dinner_menu:
-                            break
-
-        if not lunch_menu and not dinner_menu:
-            print("⚠️ 식단 파싱 결과 없음. 서버 응답 원본 일부(디버깅용):")
-            print(raw_text[:1000])
-            lunch_menu = "등록된 중식 메뉴가 없거나 표 구조를 확인 중입니다."
-            dinner_menu = "등록된 석식 메뉴가 없거나 표 구조를 확인 중입니다."
+        lunch_menu = clean_menu(meals[lunch_idx]) if len(meals) > lunch_idx else ""
+        dinner_menu = clean_menu(meals[dinner_idx]) if len(meals) > dinner_idx else ""
 
         lunch_menu = lunch_menu if lunch_menu else "등록된 중식 메뉴가 없습니다."
         dinner_menu = dinner_menu if dinner_menu else "등록된 석식 메뉴가 없습니다."
 
+        title_info = f" ({week_title})" if week_title else ""
         message_text = (
             f"🍽️ [한예종 오늘의 식단]\n"
-            f"📅 날짜: {date_display}\n\n"
+            f"📅 {date_display}{title_info}\n\n"
             f"☀️ [점심 메뉴]\n{lunch_menu}\n\n"
             f"🌙 [저녁 메뉴]\n{dinner_menu}"
         )
@@ -139,6 +114,10 @@ def get_today_menu():
 
 
 def refresh_kakao_access_token():
+    """
+    카카오톡 Access Token 갱신 (연결 지연 대비 자동 재시도 적용)
+    """
+    session = create_retry_session()
     url = "https://kauth.kakao.com/oauth/token"
     data = {
         "grant_type": "refresh_token",
@@ -148,7 +127,7 @@ def refresh_kakao_access_token():
     if KAKAO_CLIENT_SECRET:
         data["client_secret"] = KAKAO_CLIENT_SECRET
 
-    response = requests.post(url, data=data)
+    response = session.post(url, data=data, timeout=20)
     tokens = response.json()
 
     if "access_token" in tokens:
@@ -158,12 +137,16 @@ def refresh_kakao_access_token():
 
 
 def send_kakao_message(text):
+    """
+    카카오톡 '나에게 보내기' API 호출
+    """
     try:
         access_token = refresh_kakao_access_token()
     except Exception as e:
         print(e)
         return
 
+    session = create_retry_session()
     url = "https://kapi.kakao.com/v2/api/talk/memo/default/send"
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -184,7 +167,7 @@ def send_kakao_message(text):
         "template_object": json.dumps(template_object, ensure_ascii=False)
     }
 
-    response = requests.post(url, headers=headers, data=data)
+    response = session.post(url, headers=headers, data=data, timeout=20)
     result = response.json()
 
     if result.get("result_code") == 0:
