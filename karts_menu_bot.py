@@ -60,9 +60,11 @@ def get_today_menu():
         # 1단계: 메인 페이지에 먼저 접속하여 JSESSIONID 세션 쿠키 발급받기
         session.get(LOGIN_PAGE_URL, headers={"User-Agent": headers["User-Agent"]}, timeout=15)
 
-        # 2단계: POST 요청으로 주간 식단 JSON 데이터 가져오기
-        # (Payload가 비어 있거나 기본 파라미터가 필요한 경우 모두 대응)
-        response = session.post(MENU_URL, headers=headers, data={}, timeout=15)
+        # 2단계: POST 요청으로 주간 식단 JSON 데이터 가져오기 (필수 파라미터 board_div=skmenu 포함)
+        payload = {
+            "board_div": "skmenu"
+        }
+        response = session.post(MENU_URL, headers=headers, data=payload, timeout=15)
         response.raise_for_status()
 
         result_json = response.json()
