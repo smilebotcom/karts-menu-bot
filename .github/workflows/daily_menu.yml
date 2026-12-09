@@ -1,36 +1,30 @@
 name: Daily KARTS Menu Notification
 
 on:
-schedule:
-# GitHub Actions는 UTC 기준입니다.
-# 한국 시간(KST = UTC+9) 오전 10시 00분은 UTC 기준 새벽 1시 00분입니다.
-# 월~금(평일)만 실행하려면 '0 1 * * 1-5' 를 사용합니다.
-- cron: '0 1 * * 1-5'
-
-""GitHub 웹페이지에서 수동으로 테스트 실행할 수 있도록 허용""
-
-workflow_dispatch:
+  schedule:
+    - cron: '0 1 * * 1-5'
+  workflow_dispatch:
 
 jobs:
-send-menu:
-runs-on: ubuntu-latest
+  send-menu:
+    runs-on: ubuntu-latest
 
-steps:
-  - name: 1. 저장소 코드 가져오기
-    uses: actions/checkout@v4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-  - name: 2. Python 환경 설정
-    uses: actions/setup-python@v5
-    with:
-      python-version: '3.10'
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
 
-  - name: 3. 필수 라이브러리 설치
-    run: |
-      pip install requests beautifulsoup4
+      - name: Install dependencies
+        run: |
+          pip install requests beautifulsoup4
 
-  - name: 4. 식단 알림 스크립트 실행
-    env:
-      KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
-      KAKAO_REFRESH_TOKEN: ${{ secrets.KAKAO_REFRESH_TOKEN }}
-    run: |
-      python karts_menu_bot.py
+      - name: Run menu bot
+        env:
+          KAKAO_REST_API_KEY: ${{ secrets.KAKAO_REST_API_KEY }}
+          KAKAO_REFRESH_TOKEN: ${{ secrets.KAKAO_REFRESH_TOKEN }}
+        run: |
+          python karts_menu_bot.py
