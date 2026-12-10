@@ -2,7 +2,7 @@ name: Daily KARTS Menu Notification
 
 on:
   schedule:
-    - cron: '0 1 * * 1-5'
+    - cron: '15 0 * * 1-5'  
   workflow_dispatch:
 
 jobs:
